@@ -13,7 +13,9 @@
   - `createGithubSecretWriter` / `githubPushers`: GitHub App JWT, narrowed installation tokens,
     repository and organization secrets (preserving an org secret's visibility and selected
     repositories).
-  - `sealedBox` / `openSealedBox`: libsodium sealed boxes without a dependency.
+  - `sealedBox` / `openSealedBox`: libsodium sealed boxes on `tweetnacl` + `blakejs`.
+- **Dependencies:** the kit's first runtime dependencies, `tweetnacl@1.0.3` and `blakejs@1.2.1`
+  (exact pins; neither has install scripts or dependencies), used only by `creds`.
 
 ## 0.3.0 and earlier
 

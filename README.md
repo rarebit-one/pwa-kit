@@ -1,6 +1,6 @@
 # @rarebit-one/pwa-kit
 
-Small, dependency-free building blocks for a **private, installable PWA served through a
+Small building blocks for a **private, installable PWA served through a
 single serverless function**: the function is the sign-in gate, the API, and a proxy for the
 site files kept in a private bucket.
 
@@ -20,7 +20,9 @@ site files kept in a private bucket.
 - **creds**: rotate DigitalOcean OAuth grants into GitHub Actions secrets: the OAuth client,
   an encrypted per-team store, a GitHub App secret writer and the rotation, behind your policy.
 
-Node 18 or later. No runtime dependencies. MIT licensed.
+Node 18 or later. MIT licensed. Runtime dependencies: `tweetnacl` and `blakejs` (exact pins,
+no install scripts, no dependencies of their own), used only by `creds` for GitHub's sealed
+boxes; every other module is dependency-free.
 
 ```bash
 npm install @rarebit-one/pwa-kit
@@ -343,8 +345,8 @@ await creds.disconnect(user, 'example');
   each write needs. An existing org secret keeps its visibility; for `selected`, the current
   repositories are read and sent back unchanged (and nothing is written if GitHub lists fewer
   than it counts, so install the App on every selected repository). Values are encrypted with a libsodium sealed
-  box implemented on `node:crypto` (X25519) plus small XSalsa20, Poly1305 and BLAKE2b routines,
-  tested against RFC vectors and libsodium output.
+  box built from `tweetnacl` (`box`: X25519 + XSalsa20-Poly1305) and `blakejs` (the BLAKE2b-192
+  nonce), with sealed boxes produced by libsodium kept as regression fixtures.
 - **No secrets out.** No route, status, event, alert or error carries a token; text is passed
   through `redact` as a second guard.
 - **Isolation.** Use one DO OAuth app, one GitHub App and one encryption key per deployment.

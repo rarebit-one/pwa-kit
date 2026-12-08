@@ -29,4 +29,6 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
+      # Exact pins from package-lock.json; no dependency runs install scripts.
+      - run: npm ci --ignore-scripts
       - run: npm test

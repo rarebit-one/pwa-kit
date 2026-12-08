@@ -1,12 +1,16 @@
 {
   "name": "@rarebit-one/pwa-kit",
   "version": "0.4.0",
-  "description": "Small, dependency-free building blocks for a private, installable PWA served through a serverless function: inline build, service worker with install guards and a kill switch, feed cache with self-wipe, signed sessions, GitHub OAuth, bucket publish, last-writer-wins state, a stateless MCP transport, Web Push, and credential rotation (DigitalOcean OAuth grants pushed to GitHub Actions secrets).",
+  "description": "Small building blocks for a private, installable PWA served through a serverless function: inline build, service worker with install guards and a kill switch, feed cache with self-wipe, signed sessions, GitHub OAuth, bucket publish, last-writer-wins state, a stateless MCP transport, Web Push, and credential rotation (DigitalOcean OAuth grants pushed to GitHub Actions secrets).",
   "license": "MIT",
   "author": "Rarebit One",
   "type": "module",
   "engines": {
     "node": ">=18"
+  },
+  "dependencies": {
+    "blakejs": "1.2.1",
+    "tweetnacl": "1.0.3"
   },
   "exports": {
     "./build": "./src/build.mjs",
