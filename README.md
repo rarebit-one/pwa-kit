@@ -1,6 +1,6 @@
 # @rarebit-one/pwa-kit
 
-Small, dependency-free building blocks for a **private, installable PWA served through a
+Small building blocks for a **private, installable PWA served through a
 single serverless function**: the function is the sign-in gate, the API, and a proxy for the
 site files kept in a private bucket.
 
@@ -17,8 +17,12 @@ site files kept in a private bucket.
 - **mcp**: a stateless JSON-RPC-over-POST MCP transport, and scoped keys.
 - **push**: Web Push on `node:crypto` (VAPID signing, RFC 8291 encryption, `sendPush`), with
   worker handlers and client subscribe helpers.
+- **creds**: rotate DigitalOcean OAuth grants into GitHub Actions secrets: the OAuth client,
+  an encrypted per-team store, a GitHub App secret writer and the rotation, behind your policy.
 
-Node 18 or later. No runtime dependencies. MIT licensed.
+Node 18 or later. MIT licensed. Runtime dependencies: `tweetnacl` and `blakejs` (exact pins,
+no install scripts, no dependencies of their own), used only by `creds` for GitHub's sealed
+boxes; every other module is dependency-free.
 
 ```bash
 npm install @rarebit-one/pwa-kit
@@ -269,6 +273,96 @@ const endpoint = await unsubscribePush();          // tell the server to forget 
 
 `logoutAndWipe` unregisters the worker, which also ends its push subscription; the server
 should forget the device's subscription at logout too.
+
+## creds
+
+Keep CI credentials alive without a human every 90 days. DigitalOcean has no API to mint
+personal access tokens, but its OAuth API gives a confidential app 30-day access tokens and
+single-use refresh tokens. One person consents once per DO team; after that `rotate` refreshes
+the grant and writes each new access token into GitHub Actions secrets through a GitHub App.
+
+```js
+import { createCreds, createDoOAuth, createGithubSecretWriter, githubPushers } from '@rarebit-one/pwa-kit/creds';
+
+const oauth = createDoOAuth({
+  clientId: () => env.DO_OAUTH_CLIENT_ID, clientSecret: () => env.DO_OAUTH_CLIENT_SECRET,
+  redirectUri: 'https://app.example.com/oauth/do/callback',
+  secret: () => env.SESSION_SECRET,           // signs the state; a separate subkey is derived
+  scope: 'app:read',                          // least privilege, shown on the consent page
+});
+const github = createGithubSecretWriter({ appId: () => env.GH_APP_ID, privateKey: () => env.GH_APP_PRIVATE_KEY });
+
+const creds = createCreds({
+  teams: [{
+    key: 'example', name: 'Example', teamName: 'Example Team',   // or teamUuid
+    destinations: [
+      { id: 'org', kind: 'github-org-secret', org: 'example-org', name: 'DO_TOKEN' },
+      { id: 'web', kind: 'github-repo-secret', owner: 'example-org', repo: 'example-repo', name: 'DO_TOKEN' },
+    ],
+  }],
+  backend,                                   // { get(path) → { value, etag } | null, put(path, value, { ifMatch | ifNoneMatch }) }
+  encryptionKey: () => env.CREDS_ENCRYPTION_KEY, // 32 bytes, base64: generateEncryptionKey()
+  oauth,
+  pushers: githubPushers(github),
+  can: (actor, action, team) => admins.includes(actor),   // your policy; the kit ships no roles
+  alerts: { recipients: (team) => admins, send: (alert) => notify(alert) },
+});
+
+// Routes (your app wires them behind its own session gate):
+await creds.connectStart(user, 'example');                  // → { ok, url }: redirect there
+await creds.connectCallback(user, { code, state, error });  // stores the grant, pushes at once
+await creds.rotate('machine:rotate', 'example', { deadline }); // from a scheduled job, key-gated, one team per call
+await creds.status(user);                                    // what the UI shows; never a token
+await creds.disconnect(user, 'example');
+```
+
+- **Actors and policy.** Every call names an `actor` and asks `can(actor, action, team)` with
+  `creds.view`, `creds.connect`, `creds.reconnect`, `creds.disconnect` or `creds.rotate`. A
+  policy that throws, or returns anything but `true`, denies. A scheduled rotation uses its own
+  machine actor.
+- **State.** The OAuth `state` is HMAC-signed, expires (10 minutes), and names the actor and
+  team: the callback refuses it from anyone else. PKCE S256 is sent too, with the verifier
+  derived from the state, so nothing is stored between the two legs. A consent for the wrong DO
+  team (by `teamUuid`, `teamName`, or the team already connected) is refused and revoked.
+- **At rest.** One record per team, with the refresh and access tokens as AES-256-GCM
+  envelopes bound to the record path and field. `previousKeys` lets you rotate the key.
+- **Rotation.** Refreshes when the access token has under 10 days left (or `force`), then
+  **saves the new refresh token before anything else**: DO refresh tokens work once, and a
+  refresh kills the previous access token. Then it verifies the new token
+  (`GET /v2/apps?per_page=1` and the team uuid), pushes it to every destination, and records
+  the outcome. Only a verified token is ever pushed: a stored one that failed (or was never
+  checked) is verified again first. A push that failed is retried on the next run with the
+  stored token, without a refresh. Only `400 invalid_grant` from DO marks the team
+  `needs_reconnect`; 429, 5xx, `invalid_client` and network errors are retried next time.
+- **Deadlines.** Serverless functions get killed. Pass `deadline` (epoch ms, e.g. from the
+  runtime) to `rotate`, `rotateAll` and `connectCallback`: a refresh is never started with
+  under `minRefreshWindowMs` (20 s) left (reason `no_time`), every network call has a timeout
+  (DO token and verify calls, GitHub requests: 10 s), saves retry with a short backoff inside the
+  deadline, and secret writes stop when time runs short (they resume next run). Rotate one team
+  per invocation, and give the function a generous timeout.
+- **Revocation.** Disconnect, a wrong-team consent and a failed save revoke both tokens of the
+  grant (DO documents access-token revocation; the refresh token is revoked the same way, under
+  its access token). A reconnect revokes the replaced grant's refresh token at once and its
+  access token once every destination holds the new one.
+- **Concurrency.** The backend does compare-and-set; a rotation leases the record (60 s), and a
+  second rotation, connect or disconnect meanwhile is refused as `busy`.
+- **Team binding.** `teamUuid` (config) is authoritative when set; otherwise the DO team uuid
+  recorded at the first connect stays binding, across a disconnect too; before that, `teamName`.
+- **Audit.** Each record keeps its last 200 events (`connected`, `reconnected`, `rotated`,
+  `pushed`, `failed`, `needs_reconnect`, `disconnected`) with actor and time, and `grantedBy`:
+  the app user and the DO user who consented. The grant ends if that DO user leaves the team, so
+  show the grantor and let any admin reconnect.
+- **Alerts** go to `alerts.recipients(team)`, once per failure type per day.
+- **GitHub.** The App needs only *Secrets* (repository) and *Organization secrets*, read and
+  write, on the repositories it writes. Installation tokens are narrowed to the one permission
+  each write needs. An existing org secret keeps its visibility; for `selected`, the current
+  repositories are read and sent back unchanged (and nothing is written if GitHub lists fewer
+  than it counts, so install the App on every selected repository). Values are encrypted with a libsodium sealed
+  box built from `tweetnacl` (`box`: X25519 + XSalsa20-Poly1305) and `blakejs` (the BLAKE2b-192
+  nonce), with sealed boxes produced by libsodium kept as regression fixtures.
+- **No secrets out.** No route, status, event, alert or error carries a token; text is passed
+  through `redact` as a second guard.
+- **Isolation.** Use one DO OAuth app, one GitHub App and one encryption key per deployment.
 
 ## Releasing
 
