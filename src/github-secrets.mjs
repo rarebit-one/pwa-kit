@@ -14,7 +14,7 @@
 //
 // Org secrets: an existing secret keeps its visibility. When it is `selected`, the current list
 // of repositories is read first and sent back unchanged, so a rotation never widens (or drops)
-// who can read it. A secret that doesn't exist yet is created `selected` with the configured
+// who can read it; if the list can't be read in full, nothing is written. A secret that doesn't exist yet is created `selected` with the configured
 // `repositories` (names in the org), and refused when none are configured.
 //
 // Nothing here logs. Errors carry a status and a short reason, never a token or a value.
@@ -116,13 +116,20 @@ export function createGithubSecretWriter({
     return { ok: true, status: r.status, created: r.status === 201 };
   }
 
+  // The full current list, or an error. If GitHub reports more repositories than it lists (an
+  // installation may not see all of them), refuse: writing back a shorter list would narrow it.
   async function selectedRepoIds(org, name, token) {
     const ids = [];
+    let total = null;
     for (let page = 1; page <= 50; page++) {
       const r = await call('GET', `/orgs/${seg(org)}/actions/secrets/${seg(name)}/repositories?per_page=100&page=${page}`, { token });
       if (!r.ok || !Array.isArray(r.data?.repositories)) throw new GithubError('could not read the secret\'s selected repositories', r.status);
+      if (Number.isSafeInteger(r.data.total_count)) total = r.data.total_count;
       for (const repo of r.data.repositories) if (Number.isSafeInteger(repo?.id)) ids.push(repo.id);
-      if (r.data.repositories.length < 100 || ids.length >= (r.data.total_count ?? Infinity)) break;
+      if (r.data.repositories.length < 100 || (total != null && ids.length >= total)) break;
+    }
+    if (total == null || ids.length !== total) {
+      throw new GithubError(`could not list every repository selected for ${name} (${ids.length} of ${total ?? '?'}); install the GitHub App on all of them`, 0);
     }
     return ids;
   }

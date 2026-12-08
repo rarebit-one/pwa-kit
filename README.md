@@ -341,7 +341,8 @@ await creds.disconnect(user, 'example');
 - **GitHub.** The App needs only *Secrets* (repository) and *Organization secrets*, read and
   write, on the repositories it writes. Installation tokens are narrowed to the one permission
   each write needs. An existing org secret keeps its visibility; for `selected`, the current
-  repositories are read and sent back unchanged. Values are encrypted with a libsodium sealed
+  repositories are read and sent back unchanged (and nothing is written if GitHub lists fewer
+  than it counts, so install the App on every selected repository). Values are encrypted with a libsodium sealed
   box implemented on `node:crypto` (X25519) plus small XSalsa20, Poly1305 and BLAKE2b routines,
   tested against RFC vectors and libsodium output.
 - **No secrets out.** No route, status, event, alert or error carries a token; text is passed

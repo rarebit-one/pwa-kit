@@ -71,8 +71,9 @@ export function fakeGithub({
       if (!s) return json({ message: 'Not Found' }, 404);
       const per = Number(u.searchParams.get('per_page') || 30);
       const page = Number(u.searchParams.get('page') || 1);
-      const all = s.repos.map((id) => ({ id }));
-      return json({ total_count: all.length, repositories: all.slice((page - 1) * per, page * per) });
+      // `hidden` repositories count in total_count but are not listed (not visible to the app).
+      const all = s.repos.filter((id) => !(s.hidden || []).includes(id)).map((id) => ({ id }));
+      return json({ total_count: s.repos.length, repositories: all.slice((page - 1) * per, page * per) });
     }
     if ((m = new RegExp(`^/orgs/${org}/actions/secrets/([A-Z_0-9]+)$`).exec(path))) {
       const name = m[1];

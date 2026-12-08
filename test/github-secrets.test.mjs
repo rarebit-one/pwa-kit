@@ -55,6 +55,13 @@ test('org secret with selected visibility: the current repositories are read and
   assert.deepEqual(gh.calls.find((c) => c.path.endsWith('/access_tokens')).body, { permissions: { organization_secrets: 'write' } });
 });
 
+test('org secret: when GitHub lists fewer selected repositories than it counts, nothing is written', async () => {
+  const gh = fakeGithub({ appPublicKey: app.publicKey, orgSecrets: { DO_TOKEN: { visibility: 'selected', repos: [101, 102, 103], hidden: [103] } } });
+  await assert.rejects(writer(gh).putOrgSecret({ org: 'example-org', name: 'DO_TOKEN', value: 'v' }), /2 of 3.*install the GitHub App/);
+  assert.ok(!gh.calls.some((c) => c.method === 'PUT'));
+  assert.deepEqual(gh.state.orgSecrets.DO_TOKEN.repos, [101, 102, 103]);
+});
+
 test('org secret with private or all visibility keeps it (never widened, never narrowed)', async () => {
   for (const visibility of ['private', 'all']) {
     const gh = fakeGithub({ appPublicKey: app.publicKey, orgSecrets: { DO_TOKEN: { visibility, repos: [] } } });
