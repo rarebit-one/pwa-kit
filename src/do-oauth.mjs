@@ -4,7 +4,8 @@
 //   start({ actor, team, teamHint? })    → { url } the DO consent page
 //   exchange({ actor, code, state })     → { ok, team, grant } or { ok: false, error }
 //   refresh(refreshToken)                → { ok, grant } or { ok: false, error, definitive }
-//   revoke(accessToken)                  → { ok }
+//   revoke(token, { bearer })            → { ok }
+//   revokeGrant({ accessToken, refreshToken }) → revoke both (best effort)
 //
 // `state` is an HMAC-signed claim set { kind, actor, team, nonce, expiry }: the callback only
 // accepts it from the same actor (the app's session subject) that started the connect, for the
@@ -105,9 +106,10 @@ export function createDoOAuth({
       if (grant) return { ok: true, grant };
       // Only DO's short error code is kept (e.g. invalid_grant), never the body.
       const code = body && typeof body.error === 'string' ? body.error.replace(/[^a-z_]/gi, '').slice(0, 40) : '';
-      // A 4xx answer means the grant itself was refused (dead or revoked refresh token, bad
-      // code): retrying won't help. A 5xx or a malformed 2xx might.
-      return { ok: false, status: r.status, error: code || `token endpoint answered ${r.status}`, definitive: r.status >= 400 && r.status < 500 };
+      // Only 400 invalid_grant means the grant itself is gone (spent, revoked or expired refresh
+      // token, bad code): retrying can't help. Everything else (429, 5xx, invalid_client, a
+      // malformed 2xx) may be transient or a config problem, so the chain is kept and retried.
+      return { ok: false, status: r.status, error: code || `token endpoint answered ${r.status}`, definitive: r.status === 400 && code === 'invalid_grant' };
     } catch (e) {
       return { ok: false, status: 0, error: e?.name === 'AbortError' ? 'token endpoint timed out' : 'token endpoint unreachable', definitive: false };
     } finally { clearTimeout(t); }
@@ -133,18 +135,33 @@ export function createDoOAuth({
     return tokenCall({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: val(clientId), client_secret: val(clientSecret) });
   }
 
-  /** Revoke an access token (best effort). → { ok, status } */
-  async function revoke(accessToken) {
-    if (!accessToken) return { ok: false, status: 0 };
+  /**
+   * Revoke a token (best effort, never throws). → { ok, status }. DO documents revoking an access
+   * token, authenticated by itself; `bearer` lets a refresh token be revoked under its access
+   * token (RFC 7009 style; DO doesn't document refresh-token revocation, so this may be a no-op).
+   */
+  async function revoke(token, { bearer = token } = {}) {
+    if (!token || !bearer) return { ok: false, status: 0 };
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), timeoutMs);
     try {
       const r = await fetchImpl(U.revoke, {
         method: 'POST',
-        headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ token: accessToken }).toString(),
+        headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token }).toString(),
+        signal: ac.signal,
       });
       return { ok: r.ok, status: r.status };
-    } catch { return { ok: false, status: 0 }; }
+    } catch { return { ok: false, status: 0 }; } finally { clearTimeout(t); }
   }
 
-  return { configured, start, checkState, exchange, refresh, revoke };
+  /** Revoke a whole grant: the refresh token first (under the access token), then the access token. */
+  async function revokeGrant({ accessToken, refreshToken } = {}) {
+    const out = { refresh: { ok: false, status: 0 }, access: { ok: false, status: 0 } };
+    if (refreshToken) out.refresh = await revoke(refreshToken, { bearer: accessToken || refreshToken });
+    if (accessToken) out.access = await revoke(accessToken);
+    return out;
+  }
+
+  return { configured, start, checkState, exchange, refresh, revoke, revokeGrant };
 }

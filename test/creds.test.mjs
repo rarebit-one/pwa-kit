@@ -11,12 +11,14 @@ const INFO = { name: 'Sam', email: 'sam@example.com', uuid: 'do-user-1', team_uu
 
 // A fake DigitalOcean: issues numbered token pairs, enforces single-use refresh tokens and the
 // death of the previous access token, and answers the verify call for live access tokens.
-function fakeDo({ info = INFO } = {}) {
+function fakeDo({ info: info0 = INFO } = {}) {
+  let info = info0;
   let n = 0;
   const live = { refresh: new Set(), access: new Set() };
   const pairOf = new Map(); // refresh → access issued with it
   const calls = [];
   const mode = { token: 'ok', verify: 'ok' };
+  const revoked = [];
   const issue = () => {
     n++;
     const access = `doo_v1_access${n}`;
@@ -31,20 +33,24 @@ function fakeDo({ info = INFO } = {}) {
     if (url.endsWith('/oauth/token')) {
       if (mode.token === 'down') throw new Error('network down dor_v1_x');
       if (mode.token === '500') return json({ error: 'server_error' }, 500);
+      if (mode.token === '429') return json({ error: 'rate_limited' }, 429);
+      if (mode.token === 'invalid_client') return json({ error: 'invalid_client' }, 401);
+      if (mode.token === 'invalid_request') return json({ error: 'invalid_request' }, 400);
       if (p.grant_type === 'authorization_code') return p.code === 'good' ? json(issue()) : json({ error: 'invalid_grant' }, 400);
       if (!live.refresh.has(p.refresh_token)) return json({ error: 'invalid_grant' }, 400);
       live.refresh.delete(p.refresh_token);
       live.access.delete(pairOf.get(p.refresh_token));
       return json(issue());
     }
-    if (url.endsWith('/oauth/revoke')) { live.access.delete(p.token); return json({}); }
+    if (url.endsWith('/oauth/revoke')) { revoked.push(p.token); live.access.delete(p.token); live.refresh.delete(p.token); return json({}); }
     if (url.startsWith('https://api.digitalocean.com/v2/apps')) {
       const tok = String(init.headers?.authorization || '').replace('Bearer ', '');
+      if (mode.verify === 'hang') return new Promise((_, rej) => init.signal?.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
       return mode.verify === 'ok' && live.access.has(tok) ? json({ apps: [] }) : json({ id: 'unauthorized' }, 401);
     }
     return json({}, 404);
   };
-  return { fetch, calls, live, mode, issued: () => n };
+  return { fetch, calls, live, mode, revoked, issued: () => n, setInfo: (i) => { info = i; } };
 }
 
 const teamsCfg = () => ([
@@ -58,7 +64,7 @@ const teamsCfg = () => ([
 // Policy: alice is admin of everything; bob may only view; the machine actor may only rotate.
 const policy = (actor, action) => actor === 'alice' || (actor === 'bob' && action === 'creds.view') || (actor === 'machine:rotate' && action === 'creds.rotate');
 
-function harness({ backend = memoryBackend(), pushFail = () => false, info, now, can = policy, alertsOn = true } = {}) {
+function harness({ backend = memoryBackend(), pushFail = () => false, info, now, can = policy, alertsOn = true, opts = {} } = {}) {
   const d = fakeDo({ info });
   let t = T0;
   const clock = now || (() => t);
@@ -75,11 +81,12 @@ function harness({ backend = memoryBackend(), pushFail = () => false, info, now,
     get: (p) => backend.get(p),
     put: async (p, v, o) => { log.push({ step: 'put', refresh: v.refresh || null }); return backend.put(p, v, o); },
   };
-  const oauth = createDoOAuth({ clientId: 'cid', clientSecret: 'csecret', redirectUri: 'https://hq.example.com/oauth/do/callback', secret: 'x'.repeat(32), fetch: d.fetch, now: clock });
+  const oauth = createDoOAuth({ clientId: 'cid', clientSecret: 'csecret', redirectUri: 'https://app.example.com/oauth/do/callback', secret: 'x'.repeat(32), fetch: d.fetch, now: clock });
   const creds = createCreds({
     teams: teamsCfg(), backend: tracked, encryptionKey: KEY, oauth, can, fetch: d.fetch, now: clock,
     pushers: { 'github-org-secret': pusher('org'), 'github-repo-secret': pusher('repo') },
     alerts: alertsOn ? { recipients: async () => ['alice'], send: async (a) => { sentAlerts.push(a); } } : null,
+    ...opts,
   });
   return { creds, d, backend, pushes, sentAlerts, log, advance: (ms) => { t += ms; }, at: () => t };
 }
@@ -104,7 +111,7 @@ test('connect: stores an encrypted grant with who granted it, then pushes at onc
   const stored = await rec(h);
   assert.equal(stored.state, 'connected');
   assert.deepEqual(stored.grantedBy.doUser, { uuid: 'do-user-1', email: 'sam@example.com', name: 'Sam' });
-  assert.equal(stored.grantedBy.hqActor, 'alice');
+  assert.equal(stored.grantedBy.actor, 'alice');
   assert.equal(stored.team.uuid, 'team-uuid-1');
   assert.equal(openRefresh(stored), 'dor_v1_refresh1');
   const raw = JSON.stringify([...h.backend.map.values()]);
@@ -256,9 +263,20 @@ test('a refreshed token that fails verification, or belongs to another team, is 
   assert.equal(r.ok, false);
   assert.equal(h.pushes.length, n);
   assert.equal(openRefresh(await rec(h)), 'dor_v1_refresh2', 'but the chain was still saved');
+  const stored1 = await rec(h);
+  assert.equal(stored1.accessVerified, false);
+  assert.ok(stored1.verifyFailedAt);
+  // The next (not due) run re-checks the stored token before it may be pushed: still failing → no push.
+  const again = await h.creds.rotate('machine:rotate', 'alpha');
+  assert.deepEqual([again.ok, again.refreshed, again.pushed.length], [false, false, 0]);
+  assert.equal(h.pushes.length, n);
+  // Once it verifies, it is pushed (without a refresh).
   h.d.mode.verify = 'ok';
-  assert.equal((await h.creds.rotate('alice', 'alpha')).pushed.length, 0, 'not due, and the last token never verified');
-  assert.equal((await h.creds.rotate('alice', 'alpha', { force: true })).ok, true);
+  const ok = await h.creds.rotate('machine:rotate', 'alpha');
+  assert.deepEqual([ok.ok, ok.refreshed, ok.pushed.map((p) => p.id)], [true, false, ['org', 'repo']]);
+  assert.ok(h.pushes.slice(-2).every((p) => p.token === 'doo_v1_access2'));
+  assert.equal((await rec(h)).accessVerified, true);
+  assert.equal((await rec(h)).verifyFailedAt, undefined);
 
   const m = harness();
   await connect(m);
@@ -400,4 +418,136 @@ test('config errors are caught at creation', () => {
   assert.throws(() => createCreds({ ...base, teams: [{ key: 'a', destinations: [{ id: 'x', kind: 'nowhere' }] }] }), /no pusher/);
   assert.throws(() => createCreds({ ...base, can: undefined }), /policy/);
   assert.throws(() => createCreds({ ...base, backend: {} }), /backend/);
+});
+
+// --- security review follow-ups ---------------------------------------------------------------
+
+test('deadline: a refresh is never started with too little time left; nothing is spent or leased', async () => {
+  const h = harness();
+  await connect(h);
+  const before = h.d.issued();
+  const r = await h.creds.rotate('machine:rotate', 'alpha', { force: true, deadline: h.at() + 15e3 });
+  assert.deepEqual([r.ok, r.reason, r.deferred], [false, 'no_time', true]);
+  assert.equal(h.d.issued(), before, 'the refresh token was not spent');
+  assert.equal((await rec(h)).lease, null);
+  const all = await h.creds.rotateAll('machine:rotate', { force: true, deadline: h.at() + 5e3 });
+  assert.deepEqual(all.results.map((x) => x.reason ?? 'ok'), ['no_time', 'not_connected']);
+  assert.equal((await h.creds.rotate('machine:rotate', 'alpha', { force: true, deadline: h.at() + 60e3 })).refreshed, true);
+});
+
+test('deadline: secret writes stop when time runs short and resume next run, without a refresh', async () => {
+  const h = harness({ opts: { minPushWindowMs: 30e3 } });
+  await connect(h);
+  const r = await h.creds.rotate('alice', 'alpha', { force: true, deadline: h.at() + 25e3 });
+  assert.deepEqual([r.refreshed, r.pushed.length, r.deferred, r.ok], [true, 0, 2, true]);
+  assert.equal(openRefresh(await rec(h)), 'dor_v1_refresh2', 'the refresh was saved');
+  const n = h.d.issued();
+  const next = await h.creds.rotate('alice', 'alpha');
+  assert.deepEqual([next.refreshed, next.pushed.map((p) => p.id)], [false, ['org', 'repo']]);
+  assert.ok(h.pushes.slice(-2).every((p) => p.token === 'doo_v1_access2'));
+  assert.equal(h.d.issued(), n);
+});
+
+test('only 400 invalid_grant ends the chain: 429, invalid_client and other 400s keep it connected', async () => {
+  for (const mode of ['429', 'invalid_client', 'invalid_request']) {
+    const h = harness();
+    await connect(h);
+    h.d.mode.token = mode;
+    const r = await h.creds.rotate('machine:rotate', 'alpha', { force: true });
+    assert.deepEqual([r.ok, r.state], [false, 'connected'], mode);
+    assert.equal(h.sentAlerts.at(-1).type, 'rotation_failed', mode);
+    h.d.mode.token = 'ok';
+    assert.equal((await h.creds.rotate('machine:rotate', 'alpha', { force: true })).ok, true, `${mode}: retried fine`);
+  }
+});
+
+test('a timed-out verify call fails closed (no push) instead of hanging', async () => {
+  const h = harness({ opts: { requestTimeoutMs: 20 } });
+  await connect(h);
+  const n = h.pushes.length;
+  h.d.mode.verify = 'hang';
+  const r = await h.creds.rotate('alice', 'alpha', { force: true });
+  assert.equal(r.ok, false);
+  assert.equal(h.pushes.length, n);
+  assert.match((await rec(h)).events.at(-1).detail, /timed out/);
+});
+
+test('the DO team uuid recorded at first connect stays binding across a disconnect', async () => {
+  const h = harness();
+  await connect(h);
+  await h.creds.disconnect('alice', 'alpha');
+  h.d.setInfo({ ...INFO, team_uuid: 'team-uuid-IMPOSTOR' }); // same team NAME, different team
+  const r = await connect(h);
+  assert.deepEqual([r.ok, r.reason], [false, 'wrong_team']);
+  assert.match(r.error, /first connected/);
+  assert.equal((await rec(h)).team.uuid, 'team-uuid-1');
+  h.d.setInfo(INFO);
+  assert.equal((await connect(h)).ok, true, 'the original team reconnects');
+});
+
+test('revocation covers both tokens: wrong team, disconnect, and the grant a reconnect replaces', async () => {
+  const w = harness({ info: { ...INFO, team_name: 'Someone Else' } });
+  await connect(w);
+  assert.deepEqual(w.d.revoked.sort(), ['doo_v1_access1', 'dor_v1_refresh1']);
+
+  const h = harness();
+  await connect(h);
+  const re = await connect(h); // reconnect: grant 2 replaces grant 1
+  assert.equal(re.ok, true);
+  assert.ok(h.d.revoked.includes('dor_v1_refresh1'), 'old refresh token revoked at once');
+  assert.ok(h.d.revoked.includes('doo_v1_access1'), 'old access token revoked once every secret holds the new one');
+  await h.creds.disconnect('alice', 'alpha');
+  assert.ok(h.d.revoked.includes('dor_v1_refresh2') && h.d.revoked.includes('doo_v1_access2'));
+
+  // When a secret write fails on reconnect, the old access token is left alone (CI may still use it).
+  let failing = false;
+  const f = harness({ pushFail: () => failing });
+  await connect(f);
+  failing = true;
+  await connect(f);
+  assert.ok(f.d.revoked.includes('dor_v1_refresh1'));
+  assert.ok(!f.d.revoked.includes('doo_v1_access1'));
+});
+
+test('an ambiguous save (the write landed, the answer was lost) is recognised, not treated as a failure', async () => {
+  const inner = memoryBackend();
+  let loseNextAnswer = false;
+  const lossy = {
+    map: inner.map,
+    get: (p) => inner.get(p),
+    put: async (p, v, o) => {
+      const r = await inner.put(p, v, o);
+      if (loseNextAnswer && v.refresh && inner.map.get(p).value.lastRefresh?.ok && v.lease) { loseNextAnswer = false; throw new Error('socket hang up'); }
+      return r;
+    },
+  };
+  const h = harness({ backend: lossy, opts: { sleep: async () => {} } });
+  await connect(h);
+  loseNextAnswer = true;
+  const r = await h.creds.rotate('alice', 'alpha', { force: true });
+  assert.deepEqual([r.ok, r.persisted, r.state], [true, true, 'connected']);
+  assert.equal(openRefresh(await rec(h)), 'dor_v1_refresh2');
+});
+
+test('transient save errors are retried with a backoff inside the deadline', async () => {
+  const inner = memoryBackend();
+  let fail = 0;
+  const flaky = { map: inner.map, get: (p) => inner.get(p), put: async (p, v, o) => { if (fail > 0) { fail--; throw new Error('503'); } return inner.put(p, v, o); } };
+  const waits = [];
+  const h = harness({ backend: flaky, opts: { sleep: async (ms) => { waits.push(ms); } } });
+  await connect(h);
+  fail = 2;
+  const r = await h.creds.rotate('alice', 'alpha', { force: true });
+  assert.equal(r.ok, true);
+  assert.deepEqual(waits, [250, 500]);
+  // No sleeping past the deadline: the clock advances with each sleep; the 16 s backoff would
+  // cross it (deadline − 1 s), so it is skipped.
+  let h2;
+  waits.length = 0;
+  h2 = harness({ backend: flaky, opts: { saveAttempts: 8, sleep: async (ms) => { waits.push(ms); h2.advance(ms); } } });
+  await connect(h2);
+  fail = 8; // every one of the 8 attempts fails
+  const r2 = await h2.creds.rotate('alice', 'alpha', { force: true, deadline: h2.at() + 21e3 });
+  assert.deepEqual(waits, [250, 500, 1000, 2000, 4000, 8000]);
+  assert.equal(r2.reason, 'store', 'the lease could not be written, so nothing was spent');
 });

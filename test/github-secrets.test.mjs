@@ -105,3 +105,9 @@ test('githubPushers maps destinations to the writer', async () => {
   assert.equal(gh.received['/repos/example-org/example-repo/actions/secrets/T'], 'tok-1');
   assert.equal(gh.received['/orgs/example-org/actions/secrets/T'], 'tok-2');
 });
+
+test('a GitHub request that hangs times out as a GithubError', async () => {
+  const hang = (url, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' }))));
+  const w = createGithubSecretWriter({ appId: '1', privateKey: app.pem, fetch: hang, timeoutMs: 20 });
+  await assert.rejects(w.putRepoSecret({ owner: 'o', repo: 'r', name: 'A', value: 'v' }), (e) => e.status === 0 && /timed out/.test(e.message));
+});

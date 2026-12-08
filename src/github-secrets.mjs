@@ -52,6 +52,7 @@ export function createGithubSecretWriter({
   fetch: fetchImpl = (...a) => globalThis.fetch(...a),
   apiBase = 'https://api.github.com',
   userAgent = 'pwa-kit',
+  timeoutMs = 10000,             // per GitHub request
   now = () => Date.now(),
 } = {}) {
   const configured = () => !!(val(appId) && val(privateKey));
@@ -64,13 +65,17 @@ export function createGithubSecretWriter({
       authorization: `Bearer ${app ? githubAppJwt({ appId, privateKey, now: now() }) : token}`,
     };
     if (body !== undefined) headers['content-type'] = 'application/json';
-    let r;
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), timeoutMs);
     try {
-      r = await fetchImpl(`${apiBase}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    } catch { throw new GithubError(`GitHub unreachable (${method} ${path.split('?')[0]})`, 0); }
-    let data = null;
-    if (r.status !== 204) { try { data = await r.json(); } catch { data = null; } }
-    return { status: r.status, ok: r.ok, data };
+      let r;
+      try {
+        r = await fetchImpl(`${apiBase}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: ac.signal });
+      } catch (e) { throw new GithubError(`GitHub ${e?.name === 'AbortError' ? 'timed out' : 'unreachable'} (${method} ${path.split('?')[0]})`, 0); }
+      let data = null;
+      if (r.status !== 204) { try { data = await r.json(); } catch { data = null; } }
+      return { status: r.status, ok: r.ok, data };
+    } finally { clearTimeout(t); }
   }
 
   async function installationFor(kind, owner, repo) {
@@ -166,6 +171,10 @@ export function createGithubSecretWriter({
     } else {
       throw new GithubError(`could not read the organization secret (${cur.status})`, cur.status);
     }
+    // Known race: GitHub has no compare-and-set for secrets, so a repository someone adds to (or
+    // removes from) the selection between the read above and the PUT below is overwritten by
+    // the list read here. The window is a second or two; if it matters, change the selection
+    // only when no rotation is running.
     const pk = await publicKey(base, token);
     const body = { encrypted_value: githubEncryptSecret(value, pk.key), key_id: pk.key_id, visibility };
     if (visibility === 'selected') body.selected_repository_ids = ids;

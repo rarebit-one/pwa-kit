@@ -286,7 +286,7 @@ import { createCreds, createDoOAuth, createGithubSecretWriter, githubPushers } f
 
 const oauth = createDoOAuth({
   clientId: () => env.DO_OAUTH_CLIENT_ID, clientSecret: () => env.DO_OAUTH_CLIENT_SECRET,
-  redirectUri: 'https://hq.example.com/oauth/do/callback',
+  redirectUri: 'https://app.example.com/oauth/do/callback',
   secret: () => env.SESSION_SECRET,           // signs the state; a separate subkey is derived
   scope: 'app:read',                          // least privilege, shown on the consent page
 });
@@ -311,7 +311,7 @@ const creds = createCreds({
 // Routes (your app wires them behind its own session gate):
 await creds.connectStart(user, 'example');                  // → { ok, url }: redirect there
 await creds.connectCallback(user, { code, state, error });  // stores the grant, pushes at once
-await creds.rotateAll('machine:rotate');                     // from a scheduled job, key-gated
+await creds.rotate('machine:rotate', 'example', { deadline }); // from a scheduled job, key-gated, one team per call
 await creds.status(user);                                    // what the UI shows; never a token
 await creds.disconnect(user, 'example');
 ```
@@ -330,11 +330,24 @@ await creds.disconnect(user, 'example');
   **saves the new refresh token before anything else**: DO refresh tokens work once, and a
   refresh kills the previous access token. Then it verifies the new token
   (`GET /v2/apps?per_page=1` and the team uuid), pushes it to every destination, and records
-  the outcome. A push that failed is retried on the next run with the stored token, without a
-  refresh. A refused refresh marks the team `needs_reconnect`; a network or 5xx failure is
-  retried next time.
+  the outcome. Only a verified token is ever pushed: a stored one that failed (or was never
+  checked) is verified again first. A push that failed is retried on the next run with the
+  stored token, without a refresh. Only `400 invalid_grant` from DO marks the team
+  `needs_reconnect`; 429, 5xx, `invalid_client` and network errors are retried next time.
+- **Deadlines.** Serverless functions get killed. Pass `deadline` (epoch ms, e.g. from the
+  runtime) to `rotate`, `rotateAll` and `connectCallback`: a refresh is never started with
+  under `minRefreshWindowMs` (20 s) left (reason `no_time`), every network call has a timeout
+  (DO token and verify calls, GitHub requests: 10 s), saves retry with a short backoff inside the
+  deadline, and secret writes stop when time runs short (they resume next run). Rotate one team
+  per invocation, and give the function a generous timeout.
+- **Revocation.** Disconnect, a wrong-team consent and a failed save revoke both tokens of the
+  grant (DO documents access-token revocation; the refresh token is revoked the same way, under
+  its access token). A reconnect revokes the replaced grant's refresh token at once and its
+  access token once every destination holds the new one.
 - **Concurrency.** The backend does compare-and-set; a rotation leases the record (60 s), and a
   second rotation, connect or disconnect meanwhile is refused as `busy`.
+- **Team binding.** `teamUuid` (config) is authoritative when set; otherwise the DO team uuid
+  recorded at the first connect stays binding, across a disconnect too; before that, `teamName`.
 - **Audit.** Each record keeps its last 200 events (`connected`, `reconnected`, `rotated`,
   `pushed`, `failed`, `needs_reconnect`, `disconnected`) with actor and time, and `grantedBy`:
   the app user and the DO user who consented. The grant ends if that DO user leaves the team, so

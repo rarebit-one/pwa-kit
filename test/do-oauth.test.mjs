@@ -5,7 +5,7 @@ import { createDoOAuth, grantFrom } from '../src/do-oauth.mjs';
 import { signClaims } from '../src/session.mjs';
 
 const secret = 's'.repeat(32);
-const base = { clientId: 'cid', clientSecret: 'csecret', redirectUri: 'https://hq.example.com/oauth/do/callback', secret };
+const base = { clientId: 'cid', clientSecret: 'csecret', redirectUri: 'https://app.example.com/oauth/do/callback', secret };
 const tokenBody = (over = {}) => ({
   access_token: 'doo_v1_accessAAAA', refresh_token: 'dor_v1_refreshBBBB', token_type: 'bearer', expires_in: 2592000, scope: 'app:read',
   info: { name: 'Sam', email: 'sam@example.com', uuid: 'user-uuid', team_uuid: 'team-uuid-1', team_name: 'Example Team' }, ...over,
@@ -131,4 +131,22 @@ test('revoke posts the token with a Bearer header and never throws', async () =>
   assert.equal(d.calls[0].init.headers.authorization, 'Bearer doo_v1_x');
   const o2 = createDoOAuth({ ...base, fetch: async () => { throw new Error('down'); } });
   assert.equal((await o2.revoke('t')).ok, false);
+});
+
+test('definitive means 400 invalid_grant only', async () => {
+  const cases = [[400, 'invalid_grant', true], [400, 'invalid_request', false], [401, 'invalid_client', false], [429, 'slow_down', false], [503, '', false]];
+  for (const [status, error, definitive] of cases) {
+    const o = createDoOAuth({ ...base, fetch: async () => json(error ? { error } : {}, status) });
+    const r = await o.refresh('dor_v1_x');
+    assert.deepEqual([r.ok, r.definitive], [false, definitive], `${status} ${error}`);
+  }
+});
+
+test('revokeGrant revokes the refresh token under the access token, then the access token', async () => {
+  const d = fakeDo(() => json({}));
+  const o = createDoOAuth({ ...base, fetch: d.fetch });
+  await o.revokeGrant({ accessToken: 'doo_v1_a', refreshToken: 'dor_v1_r' });
+  assert.deepEqual(d.calls.map((c) => [c.params.token, c.init.headers.authorization]), [['dor_v1_r', 'Bearer doo_v1_a'], ['doo_v1_a', 'Bearer doo_v1_a']]);
+  await o.revokeGrant({ refreshToken: 'dor_v1_only' });
+  assert.equal(d.calls.at(-1).init.headers.authorization, 'Bearer dor_v1_only');
 });

@@ -8,9 +8,9 @@
 //
 //   const creds = createCreds({ teams, backend, encryptionKey, oauth, pushers, can, alerts });
 //   creds.connectStart(actor, teamKey)            → { ok, url }      (redirect the browser there)
-//   creds.connectCallback(actor, { code, state }) → { ok, team, rotation }
-//   creds.rotate(actor, teamKey, { force })       → { ok, team, refreshed, pushed, state }
-//   creds.rotateAll(actor, { force })             → { ok, results }
+//   creds.connectCallback(actor, { code, state }, { deadline }) → { ok, team, rotation }
+//   creds.rotate(actor, teamKey, { force, deadline })   → { ok, team, refreshed, pushed, state }
+//   creds.rotateAll(actor, { force, deadline })         → { ok, results }
 //   creds.disconnect(actor, teamKey)              → { ok, team }
 //   creds.status(actor, teamKey?)                 → { ok, teams }    (never a token)
 //
@@ -21,10 +21,11 @@
 //
 // One record per configured team, at `<prefix><team key>.json` in the backend:
 //   { v, team: { key, name, uuid, doName }, state: connected | needs_reconnect | disconnected,
-//     scope, grantedBy: { hqActor, doUser: { uuid, email, name }, at },
-//     refresh: <envelope>, access: <envelope>, accessIssuedAt, accessExpiresAt,
+//     scope, grantedBy: { actor, doUser: { uuid, email, name }, at },
+//     refresh: <envelope>, access: <envelope>, accessId (random, per access token), accessIssuedAt, accessExpiresAt,
+//     accessTeamUuid, accessVerified, verifyFailedAt?, saveId,
 //     lastRefresh: { at, ok, error? }, lastPush: { at, ok, results },
-//     pushed: { <dest id>: { at, ok, tokenAt, error? } },
+//     pushed: { <dest id>: { at, ok, token: <accessId of the token written>, error? } },
 //     consecutiveFailures, alert: { type, at } | null, lease: { id, until } | null,
 //     events: [{ at, type, actor, detail? }] (append-only, capped), updatedAt }
 // Tokens are AES-256-GCM envelopes bound to their record path and field; the key comes from the
@@ -34,7 +35,13 @@
 // previous access token: lease the record → refresh → PERSIST the new pair → verify the new
 // access token → push to every destination → record the outcome → release. Losing a freshly
 // issued refresh token breaks the chain for good, so it is written before anything else is
-// attempted, and a later failure (verify, push) never loses it.
+// attempted, and a later failure (verify, push) never loses it. Only a token that passed
+// verification (team match + the API) is ever pushed; a stored one that didn't is re-checked.
+//
+// Deadlines: pass `deadline` (epoch ms, when the runtime kills the invocation). A refresh is
+// never started with less than `minRefreshWindowMs` left (reason 'no_time'), every network call
+// has a timeout, and secret writes stop when time runs short (they resume next run). Rotate one
+// team per invocation where you can.
 //
 // Concurrency: the backend does compare-and-set (`put(path, value, { ifMatch | ifNoneMatch })`
 // throwing ConflictError), and a rotation takes a short lease on the record with it. A second
@@ -130,6 +137,7 @@ export function memoryBackend(map = new Map()) {
 // --- the orchestrator ----------------------------------------------------------------------
 
 const refusal = (reason, error, extra = {}) => ({ ok: false, reason, error, ...extra });
+const newId = () => crypto.randomBytes(9).toString('base64url');
 
 export function createCreds({
   teams = [],                  // [{ key, name, teamUuid?, teamName?, destinations: [{ id, kind, ... }] }]
@@ -149,6 +157,10 @@ export function createCreds({
   maxEvents = 200,
   alertRepeatMs = DAY,         // the same alert again only after this long
   saveAttempts = 3,
+  requestTimeoutMs = 10e3,     // the verify call (DO's token calls and GitHub's have their own)
+  minRefreshWindowMs = 20e3,   // never START a refresh with less time than this before the deadline
+  minPushWindowMs = 10e3,      // don't start a secret write with less than this left
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
 } = {}) {
   if (!backend || typeof backend.get !== 'function' || typeof backend.put !== 'function') throw new Error('createCreds needs a backend { get, put }');
   if (typeof can !== 'function') throw new Error('createCreds needs a policy can(actor, action, team)');
@@ -182,12 +194,15 @@ export function createCreds({
     rec.events = [...(Array.isArray(rec.events) ? rec.events : []), e].slice(-maxEvents);
   }
 
-  // Write with compare-and-set, retrying transient failures. On a conflict, re-read: carry on
-  // only while the lease is still ours (`leaseId`), so a write never lands on a record someone
-  // else now owns.
-  async function save(team, rec, etag, { leaseId, create = false } = {}) {
+  // Write with compare-and-set. A transient error is retried with a short backoff (inside the
+  // deadline). On a conflict, re-read: carry on only while the lease is still ours (`leaseId`),
+  // so a write never lands on a record someone else now owns. Each save stamps a fresh `saveId`,
+  // so when every attempt threw but one of them actually landed (the answer was lost), the
+  // re-read recognises it and the save counts as done rather than failed.
+  async function save(team, rec, etag, { leaseId, create = false, deadline = Infinity } = {}) {
     let tag = etag;
     let lastErr = null;
+    rec.saveId = crypto.randomBytes(9).toString('base64url');
     for (let i = 0; i < saveAttempts; i++) {
       try {
         const opts = create && tag == null ? { ifNoneMatch: '*' } : { ifMatch: tag };
@@ -195,13 +210,19 @@ export function createCreds({
         return (await backend.put(pathOf(team), rec, opts)).etag;
       } catch (e) {
         lastErr = e;
-        if (e?.code !== 'conflict') continue;
-        if (!leaseId) throw e;
-        const fresh = await backend.get(pathOf(team)).catch(() => null);
-        if (!fresh || fresh.value?.lease?.id !== leaseId) throw e;
-        tag = fresh.etag;
+        if (e?.code === 'conflict') {
+          const fresh = await backend.get(pathOf(team)).catch(() => null);
+          if (fresh?.value?.saveId === rec.saveId) return fresh.etag; // an earlier attempt landed
+          if (!leaseId || !fresh || fresh.value?.lease?.id !== leaseId) throw e;
+          tag = fresh.etag;
+          continue;
+        }
+        const wait = 250 * 2 ** i;
+        if (i < saveAttempts - 1 && now() + wait < deadline - 1000) await sleep(wait);
       }
     }
+    const fresh = await backend.get(pathOf(team)).catch(() => null);
+    if (fresh?.value?.saveId === rec.saveId) return fresh.etag;
     throw lastErr || new Error('save failed');
   }
 
@@ -228,7 +249,7 @@ export function createCreds({
       destinations: (team.destinations || []).map((d) => ({
         id: d.id, kind: d.kind, label: destLabel(d),
         lastAt: pushed[d.id]?.at || null, ok: pushed[d.id] ? !!pushed[d.id].ok : null,
-        current: !!(pushed[d.id]?.ok && pushed[d.id].tokenAt === rec?.accessIssuedAt),
+        current: !!(rec?.accessId && pushed[d.id]?.ok && pushed[d.id].token === rec.accessId),
         ...(pushed[d.id]?.error ? { error: pushed[d.id].error } : {}),
       })),
       events: (rec?.events || []).slice().reverse(),
@@ -260,15 +281,30 @@ export function createCreds({
       try { const r = await verify(accessToken, rec); return r?.ok ? { ok: true } : { ok: false, error: redact(r?.error || 'verification failed') }; }
       catch (e) { return { ok: false, error: redact(e?.message || 'verification failed') }; }
     }
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), requestTimeoutMs);
     try {
-      const r = await fetchImpl(DEFAULT_VERIFY_URL, { headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' } });
+      const r = await fetchImpl(DEFAULT_VERIFY_URL, { headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' }, signal: ac.signal });
       return r.ok ? { ok: true } : { ok: false, error: `the new token was refused by the DigitalOcean API (${r.status})` };
-    } catch { return { ok: false, error: 'the DigitalOcean API was unreachable' }; }
+    } catch (e) { return { ok: false, error: e?.name === 'AbortError' ? 'the DigitalOcean API timed out' : 'the DigitalOcean API was unreachable' }; }
+    finally { clearTimeout(t); }
   }
 
-  async function pushAll(rec, accessToken, which) {
+  // Team match first (the grant's team, recorded at issue, against the record's), then the API.
+  async function checkAccess(accessToken, rec) {
+    const want = rec.team?.uuid;
+    const got = rec.accessTeamUuid;
+    if (want && got && want !== got) return { ok: false, error: 'the token belongs to a different DigitalOcean team' };
+    return verifyToken(accessToken, rec);
+  }
+
+  // Write the token to each destination, oldest-first, but only while there's time to finish
+  // one (`minPushWindowMs`); the rest stay pending and the next run writes them.
+  async function pushAll(rec, accessToken, which, deadline) {
     const results = [];
+    let deferred = 0;
     for (const d of which) {
+      if (deadline - now() < minPushWindowMs) { deferred++; continue; }
       try {
         await pushers[d.kind](d, accessToken);
         results.push({ id: d.id, ok: true });
@@ -279,39 +315,49 @@ export function createCreds({
     const at = iso(now());
     rec.pushed = { ...(rec.pushed || {}) };
     for (const r of results) {
-      rec.pushed[r.id] = r.ok ? { at, ok: true, tokenAt: rec.accessIssuedAt } : { at, ok: false, tokenAt: rec.pushed[r.id]?.tokenAt ?? null, error: r.error };
+      rec.pushed[r.id] = r.ok ? { at, ok: true, token: rec.accessId } : { at, ok: false, token: rec.pushed[r.id]?.token ?? null, error: r.error };
     }
-    rec.lastPush = { at, ok: results.every((r) => r.ok), results };
-    return results;
+    if (results.length) rec.lastPush = { at, ok: results.every((r) => r.ok), results };
+    return { results, deferred };
   }
 
   // The rotation itself, without the policy check (connectCallback reuses it for the first push).
-  async function rotateTeam(actor, team, { force = false } = {}) {
+  //
+  // `deadline` (epoch ms) is when the runtime will kill this invocation. A refresh is never
+  // STARTED with less than `minRefreshWindowMs` left: it spends the old refresh token, and the
+  // new one must be saved before the process dies. Every network call it then makes has its own
+  // timeout, so refresh (≤ 10 s) + save fit inside that window. Secret writes also stop when time
+  // runs short; they are idempotent and resume on the next run.
+  async function rotateTeam(actor, team, { force = false, deadline = Infinity } = {}) {
     const cur = await backend.get(pathOf(team));
     if (!cur) return refusal('not_connected', 'not connected', { team: team.key, state: 'not_connected' });
     if (cur.value.state === 'needs_reconnect') {
       // The refresh token is known dead: remind (deduped), don't spend anything.
       const alert = planAlert(team, cur.value, 'needs_reconnect', reconnectAlert(team).title, 'The DigitalOcean grant stopped working. An admin must reconnect it in Settings.');
-      if (alert) { try { await save(team, cur.value, cur.etag); } catch { /* reminder bookkeeping only */ } await sendAlert(team, alert); }
+      if (alert) { try { await save(team, cur.value, cur.etag, { deadline }); } catch { /* reminder bookkeeping only */ } await sendAlert(team, alert); }
       return refusal('needs_reconnect', 'needs reconnect', { team: team.key, state: 'needs_reconnect' });
     }
     if (cur.value.state !== 'connected') return refusal('not_connected', 'not connected', { team: team.key, state: cur.value.state });
     const t0 = now();
     if (leased(cur.value, t0)) return refusal('busy', 'a rotation is already running', { team: team.key, state: cur.value.state });
+    const due = force || !cur.value.access || !cur.value.accessExpiresAt || cur.value.accessExpiresAt - t0 <= refreshWithinMs;
+    if (due && deadline - t0 < minRefreshWindowMs) {
+      return refusal('no_time', 'not enough time left in this invocation to refresh safely; run it again', { team: team.key, state: cur.value.state, deferred: true });
+    }
 
     const leaseId = crypto.randomBytes(9).toString('base64url');
     const rec = { ...cur.value, lease: { id: leaseId, until: t0 + leaseMs } };
     let etag;
-    try { etag = await save(team, rec, cur.etag); }
+    try { etag = await save(team, rec, cur.etag, { deadline }); }
     catch (e) { return e?.code === 'conflict' ? refusal('busy', 'a rotation is already running', { team: team.key }) : refusal('store', 'could not lease the record', { team: team.key }); }
 
     let refreshed = false;
     let persisted = true;
     let failure = null; // { type, title, body } for the alert, or null
     let pushed = [];
+    let deferred = 0;
     let accessToken = null;
     try {
-      const due = force || !rec.access || !rec.accessExpiresAt || rec.accessExpiresAt - now() <= refreshWithinMs;
       if (due) {
         let refreshToken = null;
         try { refreshToken = openField(team, rec, 'refresh'); } catch { refreshToken = null; }
@@ -334,12 +380,15 @@ export function createCreds({
           accessToken = g.accessToken;
           rec.refresh = sealField(team, 'refresh', g.refreshToken);
           rec.access = sealField(team, 'access', g.accessToken);
+          rec.accessId = newId();
           rec.accessIssuedAt = now();
           rec.accessExpiresAt = g.expiresAt;
+          rec.accessTeamUuid = g.info?.team_uuid || '';
+          rec.accessVerified = false;
           if (g.scope) rec.scope = g.scope;
           rec.lastRefresh = { at: iso(now()), ok: true };
           addEvent(rec, 'rotated', actor, `expires ${iso(g.expiresAt)}`);
-          try { etag = await save(team, rec, etag, { leaseId }); }
+          try { etag = await save(team, rec, etag, { leaseId, deadline }); }
           catch {
             // The new refresh token could not be stored: the chain ends after this access
             // token. Still verify and push it (the deployed one is already dead), and say so.
@@ -348,27 +397,30 @@ export function createCreds({
             addEvent(rec, 'needs_reconnect', actor, 'the new refresh token could not be saved');
             failure = reconnectAlert(team, 'A refreshed token could not be saved, so the next rotation will fail. Reconnect in Settings.');
           }
-          const want = rec.team?.uuid;
-          const got = g.info?.team_uuid;
-          const v = want && got && want !== got
-            ? { ok: false, error: 'the refreshed grant belongs to a different DigitalOcean team' }
-            : await verifyToken(accessToken, rec);
-          if (!v.ok) {
-            rec.consecutiveFailures = (rec.consecutiveFailures || 0) + 1;
-            addEvent(rec, 'failed', actor, `verify: ${v.error}`);
-            failure = failure || { type: 'rotation_failed', title: `${teamName(team)}: new token failed verification`, body: v.error };
-            accessToken = null; // never push a token that doesn't work
-          }
         }
       } else {
         try { accessToken = openField(team, rec, 'access'); }
         catch (e) { failure = { type: 'rotation_failed', title: `${teamName(team)}: stored token unreadable`, body: redact(e.message) }; }
       }
 
+      // Never push a token that hasn't passed verification, fresh or stored. A stored token that
+      // failed (or was never checked, e.g. right after connect) is checked again first.
+      if (accessToken && !rec.accessVerified) {
+        const v = await checkAccess(accessToken, rec);
+        rec.accessVerified = v.ok;
+        if (!v.ok) {
+          rec.verifyFailedAt = iso(now());
+          rec.consecutiveFailures = (rec.consecutiveFailures || 0) + 1;
+          addEvent(rec, 'failed', actor, `verify: ${v.error}`);
+          failure = failure || { type: 'rotation_failed', title: `${teamName(team)}: token failed verification`, body: v.error };
+          accessToken = null;
+        } else delete rec.verifyFailedAt;
+      }
+
       if (accessToken) {
-        const which = (team.destinations || []).filter((d) => refreshed || !(rec.pushed?.[d.id]?.ok && rec.pushed[d.id].tokenAt === rec.accessIssuedAt));
+        const which = (team.destinations || []).filter((d) => refreshed || !(rec.pushed?.[d.id]?.ok && rec.pushed[d.id].token === rec.accessId));
         if (which.length) {
-          pushed = await pushAll(rec, accessToken, which);
+          ({ results: pushed, deferred } = await pushAll(rec, accessToken, which, deadline));
           const bad = pushed.filter((p) => !p.ok);
           if (bad.length) {
             rec.consecutiveFailures = (rec.consecutiveFailures || 0) + 1;
@@ -384,7 +436,7 @@ export function createCreds({
       if (!failure) rec.alert = null;
       rec.lease = null;
       if (persisted) {
-        try { await save(team, rec, etag, { leaseId }); } catch { /* the lease expires on its own */ }
+        try { await save(team, rec, etag, { leaseId, deadline }); } catch { /* the lease expires on its own */ }
       } else {
         // Best effort: record the outcome over whatever is there now, without the tokens (they
         // could not be written a moment ago either).
@@ -409,6 +461,7 @@ export function createCreds({
       persisted,
       accessExpiresAt: rec.accessExpiresAt ? iso(rec.accessExpiresAt) : null,
       pushed: pushed.map(({ id, ok, error }) => ({ id, ok, ...(error ? { error } : {}) })),
+      ...(deferred ? { deferred } : {}),
       ...(failure ? { error: failure.title } : {}),
     };
   }
@@ -425,7 +478,17 @@ export function createCreds({
     return s.error ? refusal('not_configured', s.error) : { ok: true, url: s.url };
   }
 
-  async function connectCallback(actor, { code, state, error } = {}) {
+  // The previous grant's tokens, when a reconnect replaces it (null when unreadable or absent).
+  function previousGrant(team, rec) {
+    if (!rec?.access && !rec?.refresh) return null;
+    let accessToken = null;
+    let refreshToken = null;
+    try { accessToken = rec.access ? openField(team, rec, 'access') : null; } catch { accessToken = null; }
+    try { refreshToken = rec.refresh ? openField(team, rec, 'refresh') : null; } catch { refreshToken = null; }
+    return accessToken || refreshToken ? { accessToken, refreshToken } : null;
+  }
+
+  async function connectCallback(actor, { code, state, error } = {}, { deadline = Infinity } = {}) {
     if (error) return refusal('denied', 'DigitalOcean consent was not given');
     const s = oauth.checkState(state, { actor });
     if (!s.ok) return refusal('bad_state', s.error);
@@ -440,56 +503,77 @@ export function createCreds({
     if (!ex.ok) return refusal('exchange', `DigitalOcean did not issue a token (${redact(ex.error)})`, { team: team.key });
     const g = ex.grant;
     const info = g.info || {};
-    const norm = (s) => String(s || '').trim().toLowerCase();
+    const norm = (x) => String(x || '').trim().toLowerCase();
+    // Which DO team this record belongs to: the configured teamUuid when set; otherwise the uuid
+    // recorded at the first connect, which stays binding across a disconnect (to move a record
+    // to another DO team, pin teamUuid in config or delete the record); otherwise, before the
+    // first connect, the configured teamName.
+    const boundUuid = team.teamUuid || cur?.value?.team?.uuid || '';
     let wrongTeam = '';
-    if (team.teamUuid && info.team_uuid !== team.teamUuid) wrongTeam = 'a different DigitalOcean team than the one configured';
-    else if (!team.teamUuid && team.teamName && norm(info.team_name) !== norm(team.teamName)) wrongTeam = `the DigitalOcean team "${redact(info.team_name, 80)}", not "${team.teamName}"`;
-    else if (cur?.value?.team?.uuid && cur.value.state !== 'disconnected' && info.team_uuid && cur.value.team.uuid !== info.team_uuid) wrongTeam = 'a different DigitalOcean team than the one already connected (disconnect it first)';
+    if (boundUuid && info.team_uuid !== boundUuid) wrongTeam = team.teamUuid ? 'a different DigitalOcean team than the one configured' : 'a different DigitalOcean team than the one this record was first connected to';
+    else if (!boundUuid && team.teamName && norm(info.team_name) !== norm(team.teamName)) wrongTeam = `the DigitalOcean team "${redact(info.team_name, 80)}", not "${team.teamName}"`;
     if (wrongTeam) {
-      await oauth.revoke(g.accessToken);
+      await oauth.revokeGrant({ accessToken: g.accessToken, refreshToken: g.refreshToken });
       return refusal('wrong_team', `That consent was for ${wrongTeam}. Pick the right team on the DigitalOcean page.`, { team: team.key });
     }
 
+    const previous = previousGrant(team, cur?.value);
     const rec = {
       ...(cur?.value || {}),
       v: 1,
-      team: { key: team.key, name: teamName(team), uuid: info.team_uuid || cur?.value?.team?.uuid || '', doName: info.team_name || '' },
+      team: { key: team.key, name: teamName(team), uuid: info.team_uuid || boundUuid, doName: info.team_name || '' },
       state: 'connected',
       scope: g.scope || null,
-      grantedBy: { hqActor: String(actor), doUser: { uuid: info.uuid || '', email: info.email || '', name: info.name || '' }, at: iso(now()) },
+      grantedBy: { actor: String(actor), doUser: { uuid: info.uuid || '', email: info.email || '', name: info.name || '' }, at: iso(now()) },
       refresh: sealField(team, 'refresh', g.refreshToken),
       access: sealField(team, 'access', g.accessToken),
+      accessId: newId(),
       accessIssuedAt: now(),
       accessExpiresAt: g.expiresAt,
+      accessTeamUuid: info.team_uuid || '',
+      accessVerified: false,
       lastRefresh: { at: iso(now()), ok: true },
       pushed: {},
       consecutiveFailures: 0,
       alert: null,
       lease: null,
     };
+    delete rec.verifyFailedAt;
     addEvent(rec, reconnect ? 'reconnected' : 'connected', actor, `by DigitalOcean user ${info.email || info.uuid || 'unknown'}`);
-    try { await save(team, rec, cur?.etag ?? null, { create: !cur }); }
+    // Saved BEFORE anything is pushed: if the invocation dies after this, the next rotation
+    // pushes the stored (verified-on-use) token.
+    try { await save(team, rec, cur?.etag ?? null, { create: !cur, deadline }); }
     catch (e) {
       // The grant can't be kept: give it back rather than leave a live token nobody holds.
-      await oauth.revoke(g.accessToken);
+      await oauth.revokeGrant({ accessToken: g.accessToken, refreshToken: g.refreshToken });
       return refusal(e?.code === 'conflict' ? 'busy' : 'store', e?.code === 'conflict' ? 'the record changed; try again' : 'could not save the grant', { team: team.key });
     }
-    const rotation = await rotateTeam(actor, team, { force: false });
+    // The replaced chain is retired at once (its refresh token); its access token only once every
+    // destination holds the new one, since CI may still be using it until then.
+    if (previous?.refreshToken) await oauth.revoke(previous.refreshToken, { bearer: previous.accessToken || previous.refreshToken });
+    const rotation = await rotateTeam(actor, team, { force: false, deadline });
+    if (previous?.accessToken) {
+      const after = await backend.get(pathOf(team)).catch(() => null);
+      const all = (team.destinations || []).every((d) => after?.value?.pushed?.[d.id]?.ok && after.value.pushed[d.id].token === after.value.accessId);
+      if (all) await oauth.revoke(previous.accessToken);
+    }
     return { ok: true, team: team.key, reconnected: reconnect, rotation };
   }
 
-  async function rotate(actor, teamKey, { force = false } = {}) {
+  async function rotate(actor, teamKey, { force = false, deadline = Infinity } = {}) {
     const team = byKey.get(teamKey);
     if (!team) return refusal('not_found', 'unknown team');
     if (!(await allowed(actor, 'creds.rotate', team))) return refusal('forbidden', 'not allowed', { team: team.key });
-    return rotateTeam(actor, team, { force });
+    return rotateTeam(actor, team, { force, deadline });
   }
 
-  async function rotateAll(actor, { force = false } = {}) {
+  // Every permitted team in turn, within one deadline. Prefer one team per invocation (rotate);
+  // a team that no longer fits comes back as reason 'no_time' / deferred, never half-done.
+  async function rotateAll(actor, { force = false, deadline = Infinity } = {}) {
     const results = [];
     for (const team of byKey.values()) {
       if (!(await allowed(actor, 'creds.rotate', team))) continue;
-      try { results.push(await rotateTeam(actor, team, { force })); }
+      try { results.push(await rotateTeam(actor, team, { force, deadline })); }
       catch (e) { results.push(refusal('error', redact(e?.message || 'rotation failed'), { team: team.key })); }
     }
     const live = results.filter((r) => r.reason !== 'not_connected');
@@ -503,13 +587,13 @@ export function createCreds({
     const cur = await backend.get(pathOf(team));
     if (!cur || cur.value.state === 'disconnected') return { ok: true, team: team.key, state: 'disconnected' };
     if (leased(cur.value, now())) return refusal('busy', 'a rotation is running; try again in a minute', { team: team.key });
-    let access = null;
-    try { access = openField(team, cur.value, 'access'); } catch { access = null; }
+    const previous = previousGrant(team, cur.value);
+    // Keeps team (and its uuid, which stays binding) and the event history; drops the tokens.
     const rec = { ...cur.value, state: 'disconnected', grantedBy: null, pushed: {}, alert: null, lease: null };
-    for (const f of ['refresh', 'access', 'accessIssuedAt', 'accessExpiresAt']) delete rec[f];
+    for (const f of ['refresh', 'access', 'accessId', 'accessIssuedAt', 'accessExpiresAt', 'accessTeamUuid', 'accessVerified', 'verifyFailedAt']) delete rec[f];
     addEvent(rec, 'disconnected', actor);
     await save(team, rec, cur.etag);
-    if (access) await oauth.revoke(access);
+    if (previous) await oauth.revokeGrant(previous);
     return { ok: true, team: team.key, state: 'disconnected' };
   }
 
