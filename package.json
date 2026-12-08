@@ -1,7 +1,7 @@
 {
   "name": "@rarebit-one/pwa-kit",
-  "version": "0.3.0",
-  "description": "Small, dependency-free building blocks for a private, installable PWA served through a serverless function: inline build, service worker with install guards and a kill switch, feed cache with self-wipe, signed sessions, GitHub OAuth, bucket publish, last-writer-wins state, a stateless MCP transport and Web Push.",
+  "version": "0.4.0",
+  "description": "Small, dependency-free building blocks for a private, installable PWA served through a serverless function: inline build, service worker with install guards and a kill switch, feed cache with self-wipe, signed sessions, GitHub OAuth, bucket publish, last-writer-wins state, a stateless MCP transport, Web Push, and credential rotation (DigitalOcean OAuth grants pushed to GitHub Actions secrets).",
   "license": "MIT",
   "author": "Rarebit One",
   "type": "module",
@@ -19,11 +19,13 @@
     "./state": "./src/state.mjs",
     "./mcp": "./src/mcp.mjs",
     "./push": "./src/push.mjs",
+    "./creds": "./src/creds.mjs",
     "./package.json": "./package.json"
   },
   "files": [
     "src/",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
@@ -38,7 +40,9 @@
     "oauth",
     "mcp",
     "web-push",
-    "vapid"
+    "vapid",
+    "digitalocean-oauth",
+    "github-actions-secrets"
   ],
   "repository": {
     "type": "git",
